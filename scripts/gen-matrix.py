@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Parse and validate repos.txt, emitting the entries as JSON on stdout.
+"""Parse and validate repos.txt, emitting the entries on stdout.
 
-Consumed by mirror-next.sh, which rotates through the entries. Output shape:
+Usage: gen-matrix.py [--tsv] [repos.txt]
+
+Default output is JSON:
 {"repos": [{"owner": ..., "repo": ..., "github_repo": ...}, ...]}.
+With --tsv it is one "owner<TAB>repo<TAB>github_repo" line per entry, which is
+what mirror-all.sh loops over.
 
 Each non-comment, non-blank line is: <sourcehut-owner> <sourcehut-repo>
 [github-repo], whitespace-separated (any amount, so columns can be
@@ -17,7 +21,10 @@ GH_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else 'repos.txt'
+    args = sys.argv[1:]
+    tsv = '--tsv' in args
+    args = [a for a in args if a != '--tsv']
+    path = args[0] if args else 'repos.txt'
     entries = []
     seen_src = {}
     seen_dst = {}
@@ -61,7 +68,11 @@ def main():
         print(f'::error::no mirror entries found in {path}', file=sys.stderr)
         sys.exit(1)
 
-    print(json.dumps({'repos': entries}))
+    if tsv:
+        for e in entries:
+            print(f"{e['owner']}\t{e['repo']}\t{e['github_repo']}")
+    else:
+        print(json.dumps({'repos': entries}))
     print(f'parsed {len(entries)} mirror(s)', file=sys.stderr)
 
 

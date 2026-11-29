@@ -4,7 +4,6 @@ blastwave      bw
 bptato         chawan
 fijarom        fokus
 jprotopopov    kefir
-kovmir         arm-assembly-intro
 mil            sxmo-utils
 mlb            linkhut
 sircmpwn       betamine

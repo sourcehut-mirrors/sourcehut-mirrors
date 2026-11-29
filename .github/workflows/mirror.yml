@@ -1,0 +1,63 @@
+name: Mirror SourceHut repos
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    # Every 2 hours, off the top of the hour: GitHub delays or drops scheduled
+    # runs at :00 when its queue is busy.
+    - cron: '23 */2 * * *'
+  push:
+    branches:
+      - master
+    paths:
+      - repos.txt
+      - scripts/**
+      - .github/workflows/mirror.yml
+
+# Never let two mirror runs overlap: queue instead of cancelling, so an
+# in-flight push always finishes and git.sr.ht only ever sees one of us.
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: write # the badge commit on gh-pages; mirror pushes use GH_MIRROR_TOKEN
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The bare clones are carried between runs so each run is a small fetch
+      # from git.sr.ht instead of 20-odd full clones. Cache keys are immutable,
+      # so every run saves under a new key and restores the newest one.
+      - name: Restore bare-clone cache
+        uses: actions/cache/restore@v6
+        with:
+          path: repos
+          key: mirror-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mirror-v3-
+
+      # One job, one loop: mirror-all.sh walks repos.txt sequentially. Do not
+      # turn this into a matrix (see CLAUDE.md).
+      - name: Mirror all repos, one at a time
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+          BADGE_TOKEN: ${{ github.token }}
+          BADGE_BRANCH: gh-pages
+        run: bash scripts/mirror-all.sh
+
+      # Save even when the mirror step failed, so one bad repo doesn't force
+      # every other repo to re-clone from scratch next run. Skipped when the
+      # run was cancelled, since a fetch may have been cut off mid-write.
+      - name: Save bare-clone cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: repos
+          key: mirror-v3-${{ github.run_id }}-${{ github.run_attempt }}

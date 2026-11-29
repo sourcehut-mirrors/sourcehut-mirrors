@@ -3,9 +3,14 @@
 # Mirror one SourceHut repo to github.com/sourcehut-mirrors.
 # Usage: mirror-one.sh <sourcehut-owner> <sourcehut-repo> [github-repo-name]
 #
-# Exits 0 on success or on a graceful skip (upstream not found), 1 on a
-# real failure. Never `set -e`: LAST_OUTPUT is populated via command
-# substitution and its exit status must be inspected explicitly.
+# Exit codes (mirror-all.sh relies on these):
+#   0  mirrored
+#   1  failed for a reason that may clear up on its own (network, timeout,
+#      push rejected); worth retrying later
+#   2  the upstream repo does not exist on SourceHut (404); retrying will not
+#      help, someone has to remove it from repos.txt
+# Never `set -e`: LAST_OUTPUT is populated via command substitution and its
+# exit status must be inspected explicitly.
 
 set -uo pipefail
 
@@ -21,14 +26,19 @@ export GIT_TERMINAL_PROMPT=0
 SRC_URL="https://git.sr.ht/~${OWNER}/${REPO}"
 DST_URL="https://x-access-token:${GH_MIRROR_TOKEN}@github.com/sourcehut-mirrors/${GH_NAME}.git"
 # Where the bare mirror clone is cached between runs. Defaults to repos/ next
-# to the cwd; override MIRROR_CACHE_DIR to point it at a persistent volume
-# (the container sets it to /data/repos).
+# to the cwd; override MIRROR_CACHE_DIR to put it elsewhere (the workflow
+# carries repos/ between runs with actions/cache).
 CACHE_DIR="${MIRROR_CACHE_DIR:-repos}/${GH_NAME}"
 GITHUB_API="https://api.github.com/repos/sourcehut-mirrors/${GH_NAME}"
 
-RETRY_MAX=3
-RETRY_DELAY=10
+# 4 attempts with a 15s, 45s, 135s backoff: about 3 minutes of patience, which
+# rides out the short SourceHut blips that used to fail a whole tick.
+RETRY_MAX=4
+RETRY_DELAY=15
 OP_TIMEOUT=300
+# A from-scratch clone of a big repo can legitimately run longer than a fetch
+# or push; the stalled-transfer abort below still catches a hung connection.
+CLONE_TIMEOUT=900
 
 # Abort a stalled transfer well before OP_TIMEOUT, so a hung connection
 # doesn't burn a whole attempt's budget.
@@ -51,7 +61,7 @@ is_default_branch_delete_rejected() {
 }
 
 github_api() {
-  curl -fsS --max-time 30 -H "Authorization: Bearer ${GH_MIRROR_TOKEN}" -H "Accept: application/vnd.github+json" "$@"
+  curl -fsS --max-time 30 --retry 2 --retry-delay 5 -H "Authorization: Bearer ${GH_MIRROR_TOKEN}" -H "Accept: application/vnd.github+json" "$@"
 }
 
 # Best-effort: point GitHub's configured default branch at upstream's
@@ -108,7 +118,7 @@ if [ -d "$CACHE_DIR" ]; then
     if is_missing_upstream "$LAST_OUTPUT"; then
       log "$LAST_OUTPUT" >&2
       warn "~${OWNER}/${REPO} not found on SourceHut, failing this mirror (existing GitHub mirror left untouched, other mirrors unaffected)"
-      exit 1
+      exit 2
     elif is_corrupt_cache "$LAST_OUTPUT"; then
       warn "cached clone looks corrupt, discarding it and re-cloning from scratch"
       rm -rf "$CACHE_DIR"
@@ -122,12 +132,12 @@ fi
 
 if [ ! -d "$CACHE_DIR" ]; then
   log "[$GH_NAME] cloning ~${OWNER}/${REPO} from scratch"
-  if ! TERMINAL_CHECK=is_missing_upstream run_with_retry "$RETRY_MAX" "$RETRY_DELAY" timeout "$OP_TIMEOUT" \
+  if ! TERMINAL_CHECK=is_missing_upstream run_with_retry "$RETRY_MAX" "$RETRY_DELAY" timeout "$CLONE_TIMEOUT" \
       git "${GIT_OPTS[@]}" clone --mirror "$SRC_URL" "$CACHE_DIR"; then
     if is_missing_upstream "$LAST_OUTPUT"; then
       log "$LAST_OUTPUT" >&2
       warn "~${OWNER}/${REPO} not found on SourceHut, failing this mirror (other mirrors unaffected)"
-      exit 1
+      exit 2
     fi
     log "$LAST_OUTPUT" >&2
     warn "clone failed after retries"

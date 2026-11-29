@@ -8,57 +8,53 @@ This is the `sourcehut-mirrors` GitHub organization's control repo. It mirrors a
 SourceHut (`git.sr.ht`) repositories to GitHub, one GitHub repo per mirrored project, with
 documented permission from both the upstream project owners and SourceHut. It is not sponsored,
 endorsed, or affiliated with SourceHut. There is no application code — the repo is config
-(`repos.txt`), four small scripts under `scripts/`, and a `Dockerfile` + `compose.yaml` that run
-them as a container.
+(`repos.txt`), four small scripts under `scripts/`, and one GitHub Actions workflow that runs them.
 
-The mirror runs as a **Docker container**: a long-lived loop that mirrors one repo, sleeps, and
-repeats, walking `repos.txt` one repo at a time so `git.sr.ht` is never hit by a parallel burst of
-clones. There is intentionally no CI: an earlier GitHub Actions workflow that fanned the mirror out
-as a parallel matrix was removed in favor of this. If you reintroduce automation, keep it
-one-clone-at-a-time. The "last mirror" badge lives on (see "Status badge and uptime"), but it's now
-written by the mirror loop itself, one commit per tick, rather than by CI.
+The mirror runs on **GitHub Actions** (`.github/workflows/mirror.yml`): a single scheduled job that
+walks `repos.txt` **one repo at a time**, so `git.sr.ht` is never hit by a parallel burst of clones.
+That constraint is the reason for the design — an earlier workflow fanned the mirror out as a
+parallel matrix and was removed for it, and a self-hosted Docker loop (with a VPN sidecar) ran in
+between. Whatever you change, keep it one-clone-at-a-time: no matrix, no backgrounded loop.
 
 ## Architecture
 
-Three scripts, driven each tick by the container's loop (`docker/entrypoint.sh`, PID 1 under
-tini); see "Deployment" below:
+The workflow has one job with three steps: restore the bare-clone cache, run
+`scripts/mirror-all.sh`, save the cache. It runs every 2 hours (`23 */2 * * *`, deliberately off the
+top of the hour, where GitHub delays or drops scheduled runs), on manual dispatch, and on pushes to
+`master` that touch `repos.txt`, `scripts/`, or the workflow. A `concurrency` group queues runs
+instead of overlapping them.
 
-1. **`scripts/gen-matrix.py`** parses and validates `repos.txt`, emitting the entries as a JSON
-   object (`{"repos": [{owner, repo, github_repo}, …]}`) on stdout. It exits non-zero with a
-   line-numbered `::error::` on a malformed config (bad field count, invalid GitHub repo name, or a
-   duplicate source/destination) — the single place a config mistake is fatal, so a bad line aborts
-   the tick instead of getting mirrored. (The name is a holdover from when it fed a GitHub Actions
-   matrix; it's now just the parser/validator.)
-2. **`scripts/mirror-next.sh`** is what the loop calls each tick. Each invocation mirrors exactly
-   **one** repo, rotating round-robin through the `gen-matrix.py` output via a pointer file
-   (`MIRROR_STATE_FILE`, on the `/data` volume in the container). Calling it every `INTERVAL`
-   refreshes each of the N repos once every `INTERVAL * N`, with only ever one clone/fetch in
-   flight — this is the whole point, versus a parallel fan-out that hammers `git.sr.ht`. Rotation
-   uses the stored pointer, **not** a clock-derived index, so a late or skipped tick resumes in
-   order rather than silently skipping a repo; the pointer advances *before* mirroring, so a failing
-   repo isn't retried in a tight loop — it comes back around next full cycle. The built-in loop is
-   sequential so ticks can't overlap; when driven instead by an external scheduler (`MIRROR_ONCE=1`
-   from cron/k8s), `flock` on `MIRROR_LOCK_FILE` guards against overlap if `flock` is installed
-   (it's optional — the script no-ops the lock when absent, as in the image). `MIRROR_DRY_RUN=1`
-   prints the selected repo and advances the pointer without mirroring, for eyeballing the rotation.
+1. **`scripts/gen-matrix.py`** parses and validates `repos.txt`. It emits JSON
+   (`{"repos": [{owner, repo, github_repo}, …]}`) by default, or one tab-separated line per entry
+   with `--tsv` (what `mirror-all.sh` reads). It exits non-zero with a line-numbered `::error::` on
+   a malformed config (bad field count, invalid GitHub repo name, or a duplicate
+   source/destination) — the single place a config mistake is fatal, so a bad line aborts the run
+   before anything is mirrored. (The name is a holdover from when it fed an Actions matrix.)
+2. **`scripts/mirror-all.sh`** is what the workflow runs. It loops over the entries sequentially,
+   calling `mirror-one.sh` for each, with a short pause between repos. A repo that fails gets a
+   **second pass** after all the others are done (default 2 minutes later), which absorbs short
+   SourceHut/GitHub blips. The run ends red only if a repo is still failing after that, or if a repo
+   is gone upstream. It also prunes cached clones of repos no longer in `repos.txt`, writes a job
+   summary, and calls `update-badge.sh`. `MIRROR_DRY_RUN=1` prints the order and exits.
 3. **`scripts/mirror-one.sh`** is the resilience layer that actually mirrors the one repo it's
    handed: `git clone --mirror` / `git fetch --prune --prune-tags` from
    `https://git.sr.ht/~<owner>/<repo>`, then `git push --mirror` to
    `https://github.com/sourcehut-mirrors/<github_repo>.git`, authenticated with `GH_MIRROR_TOKEN`.
-   It's worth reading in full before touching it. Per repo, it:
+   It's worth reading in full before touching it. Exit codes matter to `mirror-all.sh`: **0**
+   mirrored, **1** a failure worth retrying, **2** upstream gone (404). Per repo, it:
 
-- Retries clone/fetch/push up to 3 times with backoff (10s, 30s), each attempt bounded by a
-  5-minute `timeout` and a stalled-transfer abort (`http.lowSpeedLimit`/`http.lowSpeedTime`), so
-  one hung connection can't eat the tick.
-- Treats an upstream 404 (`repository '...' not found`) as terminal: fails (exit 1) without wasting
-  the retry budget on a deterministic outcome that retrying can't change, and leaves any existing
-  GitHub mirror untouched rather than deleting it. Because each tick mirrors a single repo, this is
-  isolated — the next tick moves on to the next repo and this one comes back around next cycle. A
-  repo failing here is either genuinely gone upstream (remove it from `repos.txt`) or temporarily
-  unreachable (next cycle retries from scratch).
+- Retries clone/fetch/push up to 4 times with backoff (15s, 45s, 135s), each attempt bounded by a
+  `timeout` (5 minutes; 15 for a from-scratch clone) and a stalled-transfer abort
+  (`http.lowSpeedLimit`/`http.lowSpeedTime`), so one hung connection can't eat the run.
+- Treats an upstream 404 (`repository '...' not found`) as terminal: exits 2 without wasting the
+  retry budget on a deterministic outcome, and leaves any existing GitHub mirror untouched rather
+  than deleting it. The other repos in the run are unaffected, but the run ends red until someone
+  removes the line from `repos.txt` — this is deliberate, so a vanished upstream gets noticed.
+  (`~kovmir/arm-assembly-intro` sat in that state for seven weeks under the old Docker loop,
+  failing every tick with nobody looking.)
 - Detects a corrupted local cache (bad/missing objects) and self-heals by discarding it and
   re-cloning, versus a plain transient fetch failure, where it leaves the cache alone so the next
-  tick can retry from where it left off.
+  attempt can retry from where it left off.
 - Best-effort syncs the local bare repo's `HEAD`, and GitHub's configured default branch (via the
   GitHub API, using `GH_MIRROR_TOKEN`), to match upstream's default branch before pushing. This
   matters beyond cosmetics: GitHub refuses to let `push --mirror` delete whatever branch is
@@ -75,9 +71,20 @@ tini); see "Deployment" below:
   already force-update and delete refs to match upstream exactly.
 - `GIT_TERMINAL_PROMPT=0` ensures a bad URL/credential fails fast instead of hanging on a prompt.
 
-The bare mirror clones are cached between ticks, one directory per `github-repo`, under
-`MIRROR_CACHE_DIR` (default `repos/` next to the cwd for local runs; `/data/repos` on the volume in
-the container). Git-ignored; won't exist in a fresh checkout.
+The bare mirror clones are cached between runs, one directory per `github-repo`, under
+`MIRROR_CACHE_DIR` (default `repos/`, git-ignored). In the workflow that directory is carried by
+`actions/cache`: every run restores the newest `mirror-v3-*` cache and saves a new one (cache keys
+are immutable), including after a failed mirror step, so one bad repo doesn't force the rest to
+re-clone. A missing cache is harmless — the run just clones everything from scratch, sequentially.
+Bump the `mirror-v3-` prefix in the workflow to throw the cache away.
+
+## Secrets and permissions
+
+- **`GH_MIRROR_TOKEN`** (repo secret, required): a PAT that can push to `sourcehut-mirrors/*` and
+  edit repo settings (Administration: write for fine-grained, `repo` scope for classic) so
+  `mirror-one.sh` can repoint a default branch.
+- The badge commit uses the job's own `GITHUB_TOKEN` (passed as `BADGE_TOKEN`), which is why the
+  workflow asks for `contents: write`. The PAT does not need access to the control repo.
 
 ## `repos.txt` format
 
@@ -89,80 +96,37 @@ starts a comment; blank lines are ignored.
 ## Adding, removing, or renaming a mirror
 
 Edit `repos.txt` directly and push to `master` — this is the only place mirror configuration
-lives, and the running container polls it from GitHub (see "Deployment"), so a push is all it takes
-to reconfigure the server. Removing a line stops future syncs but does not delete the
-already-created GitHub repo; past removals (e.g.
-`Remove ~fijarom/stutui`) have been handled as separate manual repo deletions on GitHub. Adding a
-line requires the destination `sourcehut-mirrors/<github-repo>` GitHub repo to already exist and
-be empty — `git push --mirror` doesn't create repos, and `mirror-one.sh` will fail loudly (not
-skip) if the destination is missing. New mirror requests come in as GitHub issues on this repo.
-
-## Deployment
-
-Docker (via `compose.yaml`) is the intended way to run it:
-
-```
-cp .env.example .env      # then fill in GH_MIRROR_TOKEN + WIREGUARD_PRIVATE_KEY
-docker compose up -d --build
-docker compose logs -f mirror
-```
-
-- **`.env`** holds `GH_MIRROR_TOKEN` and `WIREGUARD_PRIVATE_KEY` (both required) and an optional
-  `MIRROR_INTERVAL`; it's git-ignored. `.env.example` documents them. See "VPN" below.
-- **`MIRROR_INTERVAL`** is the sleep between ticks (any GNU `sleep` duration: `18m`, `3m`, `1h`).
-  Each repo refreshes about every `MIRROR_INTERVAL * N` (N = lines in `repos.txt`), so set it to
-  `target-refresh / N` — default `18m` gives ~6h per repo at N=20; `3m` gives hourly. **Retune it
-  when `repos.txt` grows or shrinks.**
-- The `mirror-data` named volume (`/data`) holds the rotation pointer, the polled `repos.txt`, and
-  the bare-clone cache, so restarts and rebuilds resume where they left off.
-- **`repos.txt` is polled from GitHub each tick** (`REPOS_URL`, default this repo's raw `master`),
-  so pushing a change to `master` updates the running server on the next tick — no rebuild, no
-  redeploy, nothing to touch on the box. The fetched file is validated with `gen-matrix.py` before
-  it replaces the working copy, so a malformed commit is rejected (logged, last good copy kept)
-  instead of halting the mirror; a network blip likewise keeps the last copy. Set `REPOS_URL=` (empty)
-  in `.env` to pin to the image's baked-in list instead. The scripts themselves are baked in, so
-  changing *them* still needs a `--build`.
-- The image runs one repo at a time in a loop, so it never overlaps itself. To drive it from an
-  external scheduler instead (host cron, k8s CronJob), run the image with `-e MIRROR_ONCE=1` to do
-  a single tick and exit.
-
-Image internals: Alpine + `bash git curl jq coreutils python3 tini ca-certificates`, running as a
-non-root `mirror` user. `MIRROR_STATE_FILE`, `MIRROR_LOCK_FILE`, and `MIRROR_CACHE_DIR` are set to
-`/data/...` in the `Dockerfile` so all writable state stays on the volume.
-
-**VPN:** `compose.yaml` runs the mirror behind a **gluetun** sidecar (ProtonVPN / WireGuard). The
-`mirror` service uses `network_mode: "service:gluetun"`, so all its traffic egresses through the
-tunnel and fails closed (gluetun's kill-switch) if the VPN drops; it waits for gluetun to report
-healthy before the first tick. Only `WIREGUARD_PRIVATE_KEY` is secret — it lives in the git-ignored
-`.env` and compose interpolates it into gluetun's env; the rest of the VPN config is non-secret and
-sits in `compose.yaml`. Use a **dedicated** WireGuard key here — sharing one key across two gluetun
-instances makes the tunnels fight over the peer and knock each other offline; if you rotate the
-key, update `WIREGUARD_ADDRESSES` to the address ProtonVPN pairs with it. The gluetun
-`container_name` is `sourcehut-mirrors-gluetun` so it can't collide with another gluetun on the
-host.
+lives, and the push itself triggers a mirror run. Removing a line stops future syncs but does not
+delete the already-created GitHub repo; past removals (e.g. `Remove ~fijarom/stutui`) have been
+handled as separate manual repo deletions on GitHub. Adding a line requires the destination
+`sourcehut-mirrors/<github-repo>` GitHub repo to already exist and be empty — `git push --mirror`
+doesn't create repos, and `mirror-one.sh` will fail loudly (not skip) if the destination is
+missing. New mirror requests come in as GitHub issues on this repo.
 
 ## Status badge and uptime
 
-After each tick, `mirror-next.sh` calls `scripts/update-badge.sh` (best-effort; a failure never
-affects mirroring) to publish a single JSON file to the **`gh-pages`** branch of the control repo
-via the GitHub Contents API — **one commit per tick**. The file is a Shields.io `endpoint` badge
-(`schemaVersion`/`label`/`message`/`color`) plus a `last` object of basic stats; `README.md`
-renders it from the raw `gh-pages` URL (no GitHub Pages needed). Green on a successful tick, orange
-if that repo's mirror failed. The badge update runs on both success and failure, so every tick
-leaves a heartbeat commit.
+At the end of each run, `mirror-all.sh` calls `scripts/update-badge.sh` (best-effort; a failure
+never affects mirroring) to publish a single JSON file to the **`gh-pages`** branch of the control
+repo via the GitHub Contents API — **one commit per run**. The file is a Shields.io `endpoint`
+badge (`schemaVersion`/`label`/`message`/`color`) plus a `last` object of basic stats; `README.md`
+renders it from the raw `gh-pages` URL. Green when every repo mirrored, orange (with the failed
+repos listed under `last.failed`) otherwise.
 
-The one-commit-per-tick cadence is deliberate: `gh-pages` is one of the two branches GitHub counts
+GitHub Pages itself is **not needed** and should stay disabled in the repo settings: the badge is
+read from `raw.githubusercontent.com`. With Pages enabled, every badge commit triggers GitHub's
+automatic "pages build and deployment" workflow, which fails or gets cancelled at random and was
+the source of most red runs in the Actions tab.
+
+The one-commit-per-run cadence is deliberate: `gh-pages` is one of the two branches GitHub counts
 toward the account's contribution graph (the other is the default branch), so the graph doubles as
 a bot-uptime gauge. For that to work the commit author email (`BADGE_AUTHOR_EMAIL`, default
-`sourcehut-mirrors@pm.me`) must be **verified on the GitHub account**. `gh-pages` was bootstrapped
-as an orphan branch holding just `badge/`; expect its history to grow ~one commit per tick
-(don't squash it — that would erase the contribution squares).
+`sourcehut-mirrors@pm.me`) must be **verified on the GitHub account**. Don't squash the branch's
+history — that would erase the contribution squares.
 
-Configured via `BADGE_*` env (defaults in the `Dockerfile`): `BADGE_BRANCH` (empty disables the
-whole thing — local/dev runs never publish), `BADGE_REPO`, `BADGE_PATH`, `BADGE_AUTHOR_NAME`,
-`BADGE_AUTHOR_EMAIL`. `GH_MIRROR_TOKEN` needs Contents:write on `BADGE_REPO` (the control repo), not
-just the mirror repos — a fine-grained token must include it in its repo selection. Set
-`BADGE_DRY_RUN=1` to print the intended commit + payload instead of sending it.
+Configured via `BADGE_*` env: `BADGE_BRANCH` (set in the workflow; empty disables the whole thing,
+so local runs never publish), `BADGE_TOKEN` (falls back to `GH_MIRROR_TOKEN`), `BADGE_REPO`,
+`BADGE_PATH`, `BADGE_AUTHOR_NAME`, `BADGE_AUTHOR_EMAIL`. Set `BADGE_DRY_RUN=1` to print the intended
+commit + payload instead of sending it.
 
 ## Pushing to origin
 
@@ -182,22 +146,17 @@ GIT_SSH_COMMAND="ssh -i ~/.ssh/sourcehut-mirrors -o IdentitiesOnly=yes" git push
 ## Running locally
 
 ```
-python3 scripts/gen-matrix.py repos.txt                            # validate/preview the parsed config
-GH_MIRROR_TOKEN=<token> MIRROR_DRY_RUN=1 scripts/mirror-next.sh    # show which repo is next, don't mirror
-GH_MIRROR_TOKEN=<token> scripts/mirror-next.sh                     # mirror the next repo in rotation
+python3 scripts/gen-matrix.py repos.txt                           # validate/preview the parsed config
+MIRROR_DRY_RUN=1 scripts/mirror-all.sh                            # list what a run would mirror, in order
+GH_MIRROR_TOKEN=<token> scripts/mirror-all.sh                     # mirror everything, one at a time
 GH_MIRROR_TOKEN=<token> scripts/mirror-one.sh <owner> <repo> [github-repo]   # mirror one specific repo
 ```
 
-The scripts are stdlib/POSIX-only (no dependencies to install). `mirror-one.sh` — and therefore
-`mirror-next.sh` — requires `git`, `curl`, `jq`, and GNU coreutils' `timeout` on `PATH`. `timeout`
+The scripts are stdlib/POSIX-only (no dependencies to install). `mirror-one.sh` and
+`update-badge.sh` require `git`, `curl`, `jq`, and GNU coreutils' `timeout` on `PATH`. `timeout`
 isn't on macOS, so local runs there need a shim (e.g. `brew install coreutils` and alias
-`gtimeout`) — or just run a single tick in the container, which has everything:
+`gtimeout`).
 
-```
-docker compose run --rm -e MIRROR_ONCE=1 mirror
-```
-
-Run directly from the repo root; the scripts create `repos/<github-repo>` and the
-`.mirror-state`/`.mirror.lock` files relative to the current directory (override via
-`MIRROR_CACHE_DIR` / `MIRROR_STATE_FILE` / `MIRROR_LOCK_FILE`). There are no tests, linter, or build
-step in this repo.
+`mirror-all.sh` resolves the repo root itself; `mirror-one.sh` creates `repos/<github-repo>`
+relative to the current directory (override via `MIRROR_CACHE_DIR`). `.gitattributes` pins LF line endings so the scripts
+survive a checkout on Windows. There are no tests, linter, or build step in this repo.
