@@ -1,14 +1,13 @@
 {
   "schemaVersion": 1,
   "label": "last mirror",
-  "message": "fennel-ls · 2026-11-29 15:53 UTC",
+  "message": "20/20 ok · 2026-11-30 03:36 UTC",
   "color": "green",
   "last": {
-    "at": "2026-11-29 15:53 UTC",
-    "source": "~xerool/fennel-ls",
-    "github_repo": "fennel-ls",
+    "at": "2026-11-30 03:36 UTC",
     "ok": true,
-    "position": 21,
-    "total": 21
+    "mirrored": 20,
+    "total": 20,
+    "failed": []
   }
 }
